@@ -1,0 +1,115 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== HELPER FUNCTIONS =====
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    // ===== USERS =====
+    match /users/{uid} {
+      // Siapa saja yang login bisa baca profil user.
+      // Filter "sembunyikan user yang diblokir" dilakukan di sisi
+      // aplikasi (client-side), bukan di rules, karena security rules
+      // tidak cocok untuk logic ini saat dipakai dalam list/query
+      // (get() tambahan per dokumen bisa bikin query gagal/lambat).
+      allow read: if isAuthenticated();
+
+      // Hanya pemilik akun yang bisa create/delete profilnya sendiri
+      allow create: if isOwner(uid);
+      allow delete: if isOwner(uid);
+
+      // Update: pemilik bebas update field apapun di profilnya sendiri.
+      // User LAIN (non-pemilik) hanya boleh update field follow-related
+      // (followers, followersCount, blocked) milik user ini, dan hanya
+      // field itu saja yang boleh berubah — supaya orang lain tidak bisa
+      // mengubah data profil sensitif (nama, email, dsb).
+      allow update: if isOwner(uid) ||
+        (isAuthenticated() &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['followers', 'followersCount', 'blocked']));
+    }
+
+    // ===== POSTS =====
+    match /posts/{postId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+      allow update: if isAuthenticated();
+      allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
+
+      match /comments/{commentId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+        allow update: if isAuthenticated() && resource.data.uid == request.auth.uid;
+        allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
+      }
+    }
+
+    // ===== CHATS =====
+    match /chats/{chatId} {
+      // Hanya peserta chat yang bisa baca metadata chat.
+      // exists() dicek dulu supaya listener (mis. typing indicator) ke
+      // chat yang belum pernah dibuat tidak melempar error, cukup
+      // dianggap "tidak boleh baca" / snapshot kosong, bukan crash rule.
+      allow read: if isAuthenticated() &&
+        (!exists(/databases/$(database)/documents/chats/$(chatId)) ||
+          request.auth.uid in resource.data.participants);
+      allow write: if isAuthenticated();
+
+      // Messages subcollection
+      match /messages/{messageId} {
+        // FIX: exists() dicek DULU sebelum get(), supaya rule tidak
+        // crash (error, bukan sekadar "denied") saat dokumen parent
+        // chats/{chatId} belum pernah dibuat — misalnya saat user
+        // baru pertama kali membuka percakapan dengan seseorang
+        // sebelum ada pesan apapun. Tanpa exists() ini, get(...).data
+        // akan bernilai null dan seluruh evaluasi rule melempar error,
+        // yang oleh client selalu muncul sebagai permission-denied.
+        //
+        // CATATAN: rule ini tetap butuh dokumen chats/{chatId} sudah
+        // ada supaya bisa baca pesan. Di sisi aplikasi, pastikan
+        // ensureChatExists(fromUid, toUid) selalu dipanggil dan di-await
+        // SEBELUM subscribeToMessages, supaya dokumen parent sudah
+        // pasti ada saat listener messages ini dievaluasi.
+        allow read: if isAuthenticated() &&
+          exists(/databases/$(database)/documents/chats/$(chatId)) &&
+          request.auth.uid in
+            get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+
+        // Hanya bisa kirim pesan jika kamu adalah pengirim
+        allow create: if isAuthenticated() && request.resource.data.fromUid == request.auth.uid;
+
+        // Update untuk read receipts dan reactions
+        allow update: if isAuthenticated() &&
+          exists(/databases/$(database)/documents/chats/$(chatId)) &&
+          request.auth.uid in
+            get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+
+        allow delete: if isAuthenticated() && resource.data.fromUid == request.auth.uid;
+      }
+    }
+
+    // ===== NOTIFICATIONS =====
+    match /notifications/{notifId} {
+      allow read: if isAuthenticated() && resource.data.toUid == request.auth.uid;
+      allow create: if isAuthenticated();
+      allow update: if isAuthenticated() && resource.data.toUid == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.toUid == request.auth.uid;
+    }
+
+    // ===== FOLLOW REQUESTS =====
+    match /followRequests/{requestId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isAuthenticated() && request.resource.data.fromUid == request.auth.uid;
+      allow update: if isAuthenticated() && resource.data.toUid == request.auth.uid;
+      allow delete: if isAuthenticated() &&
+        (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+    }
+  }
+}
